@@ -1,0 +1,151 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ================= Fungsi bantu =================
+    function masuk() { return request.auth != null; }
+    function profil(uid) { return get(/databases/$(database)/documents/users/$(uid)).data; }
+    function adaProfil() { return masuk() && exists(/databases/$(database)/documents/users/$(request.auth.uid)); }
+    function aktif() { return adaProfil() && profil(request.auth.uid).aktif == true; }
+    function isAdmin() { return aktif() && profil(request.auth.uid).role == 'admin'; }
+    function isGuru() { return aktif() && profil(request.auth.uid).role == 'guru'; }
+    function isStaf() { return isAdmin() || isGuru(); }
+    function isSiswa() { return aktif() && profil(request.auth.uid).role == 'siswa'; }
+
+    function ujianNow(id) { return get(/databases/$(database)/documents/ujian/$(id)).data; }
+    function ujianAfter(id) { return getAfter(/databases/$(database)/documents/ujian/$(id)).data; }
+    function pemilikUjian(id) { return isAdmin() || (isGuru() && ujianNow(id).guruId == request.auth.uid); }
+    function pemilikUjianBaru(id) { return isAdmin() || (isGuru() && ujianAfter(id).guruId == request.auth.uid); }
+
+    function setupBelumSelesai() { return !exists(/databases/$(database)/documents/pengaturan/sistem); }
+
+    // ================= Setup awal (sekali saja) =================
+    match /pengaturan/{id} {
+      allow get: if true;
+      allow create: if id == 'sistem' && masuk() && setupBelumSelesai()
+                    && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+      allow update, delete: if isAdmin();
+    }
+
+    // ================= Pengguna =================
+    match /users/{uid} {
+      allow get: if masuk() && (request.auth.uid == uid || isStaf());
+      allow list: if isStaf();
+      allow create: if isAdmin()
+                    || (masuk() && request.auth.uid == uid && request.resource.data.role == 'admin' && setupBelumSelesai());
+      allow update, delete: if isAdmin();
+    }
+
+    // Kata sandi awal (untuk cetak kartu & reset). Hanya admin yang bisa membaca.
+    match /kredensial/{uid} {
+      allow read, delete: if isAdmin();
+      allow create, update: if isAdmin()
+        || (aktif() && request.auth.uid == uid && request.resource.data.keys().hasOnly(['pw', 'email', 'diperbarui']));
+    }
+
+    match /kelas/{id} {
+      allow read: if isStaf();
+      allow write: if isAdmin();
+    }
+
+    // ================= Ujian & simulasi =================
+    match /ujian/{id} {
+      allow read: if aktif();
+      allow create: if isStaf() && request.resource.data.guruId == request.auth.uid;
+      allow update, delete: if pemilikUjian(id);
+    }
+
+    // Soal: siswa hanya boleh membaca setelah memulai ujian (token benar) dan belum mengumpulkan.
+    match /ujian/{id}/soal/{sid} {
+      allow read: if isStaf()
+        || (isSiswa() && ujianNow(id).status == 'buka'
+            && (ujianNow(id).jenis == 'simulasi'
+                || get(/databases/$(database)/documents/peserta/$(id + '_' + request.auth.uid)).data.selesai == null));
+      allow create, update: if pemilikUjianBaru(id);
+      allow delete: if pemilikUjian(id);
+    }
+
+    // Kunci jawaban: tersembunyi dari siswa, kecuali untuk SIMULASI (latihan).
+    match /kunci/{id} {
+      allow read: if isStaf()
+        || (isSiswa() && ujianNow(id).jenis == 'simulasi' && ujianNow(id).status == 'buka');
+      allow create, update: if pemilikUjianBaru(id);
+      allow delete: if pemilikUjian(id);
+    }
+
+    // Token ujian: hanya guru/admin yang bisa membaca. Siswa hanya bisa "menebak" lewat aturan buat peserta.
+    match /token/{id} {
+      allow read: if isStaf();
+      allow create, update: if pemilikUjianBaru(id);
+      allow delete: if pemilikUjian(id);
+    }
+
+    // ================= Peserta ujian (jawaban siswa) =================
+    match /peserta/{pid} {
+      allow get: if isStaf() || (masuk() && pid.split('_')[1] == request.auth.uid);
+      allow list: if isStaf() || (masuk() && resource.data.uid == request.auth.uid);
+
+      allow create: if isSiswa()
+        && request.resource.data.keys().hasOnly(['ujianId', 'uid', 'nama', 'nisn', 'kelas', 'judul', 'mapel', 'durasi',
+                                                 'token', 'mulai', 'terakhir', 'selesai', 'jawaban', 'ragu', 'pindah',
+                                                 'nilai', 'benar', 'perlu'])
+        && request.resource.data.uid == request.auth.uid
+        && pid == request.resource.data.ujianId + '_' + request.auth.uid
+        && request.resource.data.mulai == request.time
+        && request.resource.data.terakhir == request.time
+        && request.resource.data.selesai == null
+        && request.resource.data.nilai == null
+        && request.resource.data.pindah == 0
+        && request.resource.data.jawaban.size() == 0
+        && ujianNow(request.resource.data.ujianId).status == 'buka'
+        && ujianNow(request.resource.data.ujianId).jenis == 'ujian'
+        && request.resource.data.kelas == profil(request.auth.uid).kelas
+        && request.resource.data.kelas in ujianNow(request.resource.data.ujianId).kelas
+        && request.resource.data.durasi == ujianNow(request.resource.data.ujianId).durasi
+        && request.resource.data.token == get(/databases/$(database)/documents/token/$(request.resource.data.ujianId)).data.token;
+
+      // Siswa hanya boleh menyimpan jawaban selama waktu ujian (+90 detik toleransi jaringan) dan sebelum mengumpulkan.
+      // Nilai tidak bisa diubah siswa: dihitung oleh guru.
+      allow update: if isStaf()
+        || (masuk() && resource.data.uid == request.auth.uid
+            && resource.data.selesai == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['jawaban', 'ragu', 'pindah', 'terakhir', 'selesai'])
+            && request.resource.data.terakhir == request.time
+            && request.resource.data.pindah >= resource.data.pindah
+            && (request.resource.data.selesai == null || request.resource.data.selesai == request.time)
+            && request.time <= resource.data.mulai + duration.value(resource.data.durasi, 'm') + duration.value(90, 's'));
+
+      allow delete: if isStaf();
+    }
+
+    // ================= Absensi =================
+    match /absensi_kode/{sid} {
+      allow read: if isStaf();
+      allow create, update: if isAdmin()
+        || (isGuru() && getAfter(/databases/$(database)/documents/absensi_sesi/$(sid)).data.guruId == request.auth.uid);
+      allow delete: if isStaf();
+    }
+
+    match /absensi_sesi/{sid} {
+      allow read: if aktif();
+      allow create: if isStaf() && request.resource.data.guruId == request.auth.uid;
+      allow update, delete: if isAdmin() || (isGuru() && resource.data.guruId == request.auth.uid);
+
+      match /hadir/{uid} {
+        allow get: if isStaf() || (masuk() && uid == request.auth.uid);
+        allow list: if isStaf();
+        allow create: if isStaf()
+          || (isSiswa() && uid == request.auth.uid
+              && request.resource.data.keys().hasOnly(['uid', 'nama', 'nisn', 'kelas', 'status', 'kode', 'waktu'])
+              && request.resource.data.uid == request.auth.uid
+              && request.resource.data.status == 'hadir'
+              && request.resource.data.waktu == request.time
+              && request.resource.data.kelas == profil(request.auth.uid).kelas
+              && get(/databases/$(database)/documents/absensi_sesi/$(sid)).data.buka == true
+              && get(/databases/$(database)/documents/absensi_sesi/$(sid)).data.kelas == profil(request.auth.uid).kelas
+              && request.resource.data.kode == get(/databases/$(database)/documents/absensi_kode/$(sid)).data.kode);
+        allow update, delete: if isStaf();
+      }
+    }
+  }
+}
